@@ -1,0 +1,3 @@
+# .bat precisa de CRLF; .ps1 fica byte a byte (UTF-8 com BOM)
+*.bat text eol=crlf
+*.ps1 -text

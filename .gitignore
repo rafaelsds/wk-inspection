@@ -1,0 +1,6 @@
+# Relatorios tem dados do cliente (dominio, IPs, usuarios): nunca versionar
+Relatorio_Weknow_*
+
+# Ferramenta opcional baixada a parte
+diskspd.exe
+amd64/
