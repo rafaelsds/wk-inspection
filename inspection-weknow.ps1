@@ -33,9 +33,10 @@
 
   Teste de velocidade de disco:
     - Se o diskspd.exe (Microsoft) estiver na pasta do script ou no PATH, ele é usado.
-    - Caso contrário, é usado um teste nativo (E/S sem cache do Windows, blocos de 1 MiB,
-      várias threads). Os resultados são em MB/s decimais (1 MB = 1.000.000 bytes),
-      a mesma unidade usada pelos fabricantes de SSD.
+    - Caso contrário, é usado um teste nativo com a mesma configuração: 1 arquivo, blocos de 1 MiB,
+      fila de 8 operações, sem cache do Windows.
+    - São feitas várias rodadas com pausas; vale a mediana. Se oscilar muito, o item fica em Atenção.
+    - Resultados em MB/s decimais (1 MB = 1.000.000 bytes), a unidade usada pelos fabricantes de SSD.
 
 .PARAMETER Unidade
   Letra da unidade onde o Weknow está/será instalado. Padrão: detecção automática.
@@ -43,9 +44,11 @@
   Pasta onde os relatórios serão gravados. Padrão: a pasta do próprio script
   (se não houver permissão de gravação, a Área de Trabalho).
 .PARAMETER TamanhoTesteGB
-  Volume total de dados do teste de disco (padrão 4 GB). Valores maiores reduzem o efeito de caches.
-.PARAMETER ThreadsTeste
-  Quantidade de threads no teste de disco (padrão 4).
+  Limite total de dados gravados pelo teste de disco (padrão 2 GB).
+  1/4 vai para o arquivo de teste e o restante é dividido entre as rodadas de gravação.
+  O arquivo é apagado no final. Com o DiskSpd o limite não se aplica: cada rodada grava por 1 segundo.
+.PARAMETER RodadasTeste
+  Quantidade de rodadas do teste de disco (padrão 5). O resultado é a mediana.
 .PARAMETER SemTesteDisco
   Não executa o teste de velocidade de disco.
 .PARAMETER SemTesteRede
@@ -65,8 +68,8 @@
 param(
     [string]$Unidade,
     [string]$PastaSaida,
-    [ValidateRange(1, 64)][int]$TamanhoTesteGB = 4,
-    [ValidateRange(1, 32)][int]$ThreadsTeste = 4,
+    [ValidateRange(1, 64)][int]$TamanhoTesteGB = 2,
+    [ValidateRange(1, 20)][int]$RodadasTeste = 5,
     [switch]$SemTesteDisco,
     [switch]$SemTesteRede,
     [switch]$NaoAbrir,
@@ -75,7 +78,7 @@ param(
 
 $ErrorActionPreference = 'SilentlyContinue'
 $ProgressPreference    = 'SilentlyContinue'
-$versaoScript          = '3.0'
+$versaoScript          = '3.1'
 $versaoManual          = '5.2'
 $inicio                = Get-Date
 $stamp                 = Get-Date -Format 'yyyyMMdd_HHmmss'
@@ -468,125 +471,193 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using Microsoft.Win32.SafeHandles;
 
-public static class WkDiskBench
+// E/S sequencial em 1 arquivo, com fila de operações e sem o cache do Windows (equivale a SEQ1M Q8T1).
+public static class WkSeqBench
 {
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sa, uint disp, uint flags, IntPtr tmpl);
     [DllImport("kernel32.dll", SetLastError = true)]
-    static extern bool ReadFile(SafeFileHandle h, IntPtr buf, uint n, out uint done, IntPtr ov);
+    static extern bool ReadFile(SafeFileHandle h, IntPtr buf, uint n, IntPtr done, IntPtr ov);
     [DllImport("kernel32.dll", SetLastError = true)]
-    static extern bool WriteFile(SafeFileHandle h, IntPtr buf, uint n, out uint done, IntPtr ov);
+    static extern bool WriteFile(SafeFileHandle h, IntPtr buf, uint n, IntPtr done, IntPtr ov);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetOverlappedResult(SafeFileHandle h, IntPtr ov, out uint done, bool wait);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern IntPtr VirtualAlloc(IntPtr addr, UIntPtr size, uint type, uint protect);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool VirtualFree(IntPtr addr, UIntPtr size, uint type);
 
     const uint GENERIC_READ = 0x80000000, GENERIC_WRITE = 0x40000000, SHARE_RW = 3, OPEN_EXISTING = 3;
-    const uint NO_BUFFERING = 0x20000000;
+    const uint NO_BUFFERING = 0x20000000, OVERLAPPED = 0x40000000;
+    const int ERROR_IO_PENDING = 997;
 
-    public static void Prepare(string[] files, long bytesPerFile)
+    public static void Create(string file, long size)
     {
-        foreach (string f in files)
-            using (FileStream fs = new FileStream(f, FileMode.Create, FileAccess.Write, FileShare.ReadWrite))
-                fs.SetLength(bytesPerFile);
+        using (FileStream fs = new FileStream(file, FileMode.Create, FileAccess.Write, FileShare.ReadWrite))
+            fs.SetLength(size);
     }
 
-    // Retorna MB/s (decimal). Cada thread percorre o seu arquivo sequencialmente, sem cache do Windows.
-    public static double Run(string[] files, long bytesPerFile, int blockSize, bool write)
+    // Para ao atingir "seconds" (0 = sem limite de tempo) ou "maxBytes", o que vier primeiro. Retorna MB/s (decimal).
+    public static double Run(string file, long size, int block, int qd, bool write, double seconds, long maxBytes)
     {
-        int n = files.Length;
-        Thread[] threads = new Thread[n];
-        long[] done = new long[n];
-        string[] errs = new string[n];
-        ManualResetEvent go = new ManualResetEvent(false);
-        CountdownEvent ready = new CountdownEvent(n);
-
-        for (int i = 0; i < n; i++)
+        IntPtr mem = VirtualAlloc(IntPtr.Zero, (UIntPtr)(ulong)((long)block * qd), 0x3000, 0x04);
+        if (mem == IntPtr.Zero) throw new OutOfMemoryException();
+        IntPtr[] ovs = new IntPtr[qd];
+        ManualResetEvent[] evs = new ManualResetEvent[qd];
+        bool[] busy = new bool[qd];
+        try
         {
-            int idx = i;
-            threads[i] = new Thread(delegate ()
+            for (int i = 0; i < qd; i++)
             {
-                bool signaled = false;
-                IntPtr buf = VirtualAlloc(IntPtr.Zero, (UIntPtr)(uint)blockSize, 0x3000, 0x04);
-                try
+                ovs[i] = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(NativeOverlapped)));
+                evs[i] = new ManualResetEvent(false);
+            }
+            if (write)
+            {
+                // dados aleatórios: evita que compressão/deduplicação do storage infle o resultado
+                byte[] tmp = new byte[block];
+                Random rnd = new Random();
+                for (int i = 0; i < qd; i++)
                 {
-                    if (write)
-                    {
-                        byte[] tmp = new byte[blockSize];
-                        new Random(idx + 7).NextBytes(tmp);
-                        Marshal.Copy(tmp, 0, buf, blockSize);
-                    }
-                    using (SafeFileHandle h = CreateFileW(files[idx], write ? GENERIC_WRITE : GENERIC_READ, SHARE_RW,
-                                                          IntPtr.Zero, OPEN_EXISTING, NO_BUFFERING, IntPtr.Zero))
-                    {
-                        if (h.IsInvalid) throw new IOException("CreateFile falhou, erro " + Marshal.GetLastWin32Error());
-                        ready.Signal(); signaled = true;
-                        go.WaitOne();
-                        long total = 0; uint x;
-                        while (total < bytesPerFile)
-                        {
-                            bool ok = write ? WriteFile(h, buf, (uint)blockSize, out x, IntPtr.Zero)
-                                            : ReadFile(h, buf, (uint)blockSize, out x, IntPtr.Zero);
-                            if (!ok) throw new IOException("Erro de E/S " + Marshal.GetLastWin32Error());
-                            if (x == 0) break;
-                            total += x;
-                        }
-                        done[idx] = total;
-                    }
+                    rnd.NextBytes(tmp);
+                    Marshal.Copy(tmp, 0, new IntPtr(mem.ToInt64() + (long)i * block), block);
                 }
-                catch (Exception ex) { errs[idx] = ex.Message; }
-                finally
+            }
+            using (SafeFileHandle h = CreateFileW(file, write ? GENERIC_WRITE : GENERIC_READ, SHARE_RW, IntPtr.Zero,
+                                                  OPEN_EXISTING, NO_BUFFERING | OVERLAPPED, IntPtr.Zero))
+            {
+                if (h.IsInvalid) throw new IOException("CreateFile falhou, erro " + Marshal.GetLastWin32Error());
+                long offset = 0, issued = 0, total = 0;
+                int slot = 0, pending = 0;
+                string erro = null;
+                Stopwatch sw = Stopwatch.StartNew();
+                while (true)
                 {
-                    if (!signaled) ready.Signal();
-                    if (buf != IntPtr.Zero) VirtualFree(buf, UIntPtr.Zero, 0x8000);
+                    bool more = erro == null && issued < maxBytes && (seconds <= 0 || sw.Elapsed.TotalSeconds < seconds);
+                    if (!more && pending == 0) break;
+                    if (busy[slot])
+                    {
+                        uint n;
+                        if (GetOverlappedResult(h, ovs[slot], out n, true)) total += n;
+                        else erro = "Erro de E/S " + Marshal.GetLastWin32Error();
+                        busy[slot] = false; pending--;
+                    }
+                    if (more && erro == null)
+                    {
+                        if (offset + block > size) offset = 0;
+                        evs[slot].Reset();
+                        NativeOverlapped o = new NativeOverlapped();
+                        o.OffsetLow = unchecked((int)(offset & 0xFFFFFFFF));
+                        o.OffsetHigh = (int)(offset >> 32);
+                        o.EventHandle = evs[slot].SafeWaitHandle.DangerousGetHandle();
+                        Marshal.StructureToPtr(o, ovs[slot], false);
+                        IntPtr buf = new IntPtr(mem.ToInt64() + (long)slot * block);
+                        bool ok = write ? WriteFile(h, buf, (uint)block, IntPtr.Zero, ovs[slot])
+                                        : ReadFile(h, buf, (uint)block, IntPtr.Zero, ovs[slot]);
+                        int e = ok ? 0 : Marshal.GetLastWin32Error();
+                        if (!ok && e != ERROR_IO_PENDING) erro = "Erro de E/S " + e;
+                        else { busy[slot] = true; pending++; offset += block; issued += block; }
+                    }
+                    slot = (slot + 1) % qd;
                 }
-            });
-            threads[i].IsBackground = true;
-            threads[i].Start();
+                sw.Stop();
+                if (erro != null) throw new IOException(erro);
+                return total / 1e6 / sw.Elapsed.TotalSeconds;
+            }
         }
-        ready.Wait();
-        Stopwatch sw = Stopwatch.StartNew();
-        go.Set();
-        foreach (Thread t in threads) t.Join();
-        sw.Stop();
-        foreach (string e in errs) if (e != null) throw new IOException(e);
-        long sum = 0; foreach (long d in done) sum += d;
-        return sum / 1e6 / sw.Elapsed.TotalSeconds;
+        finally
+        {
+            for (int i = 0; i < qd; i++)
+            {
+                if (ovs[i] != IntPtr.Zero) Marshal.FreeHGlobal(ovs[i]);
+                if (evs[i] != null) evs[i].Close();
+            }
+            VirtualFree(mem, UIntPtr.Zero, 0x8000);
+        }
     }
 }
 '@
 
+function Get-Estatistica($Valores) {
+    $v = @($Valores | Sort-Object)
+    if (-not $v.Count) { return $null }
+    $meio = [int][math]::Floor($v.Count / 2)
+    $med = if ($v.Count % 2) { $v[$meio] } else { ($v[$meio - 1] + $v[$meio]) / 2 }
+    [pscustomobject]@{
+        Mediana = [double]$med; Minimo = [double]$v[0]; Maximo = [double]$v[-1]; Rodadas = $v.Count
+        OscilacaoPct = $(if ($med -gt 0) { [math]::Round(100 * ($v[-1] - $v[0]) / $med) } else { 0 })
+    }
+}
+
+# Regra do resultado (a mediana é o valor de referência):
+#   todas as rodadas atingem o mínimo              -> OK
+#   nenhuma rodada chega à metade do mínimo        -> FALHA (conclusivo mesmo oscilando)
+#   oscilação (máx - mín) acima de 30% da mediana  -> ATENCAO (inconclusivo)
+#   demais casos                                   -> OK/FALHA pela mediana
+function Get-StatusDisco($Est, [double]$Exigido) {
+    if ($Est.Minimo -ge $Exigido) { return 'OK' }
+    if ($Est.Maximo -lt ($Exigido / 2)) { return 'FALHA' }
+    if ($Est.OscilacaoPct -gt 30) { return 'ATENCAO' }
+    if ($Est.Mediana -ge $Exigido) { 'OK' } else { 'FALHA' }
+}
+
 function Invoke-TesteDisco {
-    param([string]$Letra, [int]$TotalGB, [int]$Threads)
+    param([string]$Letra, [int]$TotalGB, [int]$Rodadas)
     $res = [pscustomobject]@{ Leitura = $null; Gravacao = $null; Metodo = ''; Detalhe = ''; Erro = '' }
     $pasta = "${Letra}:\WeknowTesteDisco_$stamp"
+    $segLeitura = 5; $pausa = 5; $fila = 8
     try {
         New-Item -ItemType Directory -Path $pasta -Force -ErrorAction Stop | Out-Null
+        $arq = Join-Path $pasta 'teste.dat'
+        $arqMB = $TotalGB * 256                                                          # 1/4 do total: preenchimento do arquivo
+        $gravMB = [math]::Max(1, [math]::Floor(($TotalGB * 1024 - $arqMB) / $Rodadas))   # restante: rodadas de gravação
+        $tam = [long]$arqMB * 1MB
+        $porRodada = [long]$gravMB * 1MB
+        $config = "1 arquivo de $arqMB MiB, blocos de 1 MiB, fila de $fila, sem cache do Windows, $Rodadas rodadas com pausas"
 
         $diskspd = @((Join-Path $PSScriptRoot 'diskspd.exe'), (Join-Path $PSScriptRoot 'amd64\diskspd.exe'),
                      (Get-Command diskspd.exe).Source) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
         if ($diskspd) {
-            $res.Metodo = "DiskSpd ($diskspd)"
-            $arq  = Join-Path $pasta 'teste.dat'
-            $base = @("-c$($TotalGB)G", '-b1M', "-t$Threads", '-o8', '-si', '-Sh', '-W2', '-d15')
-            $outW = (& $diskspd @base '-w100' $arq 2>&1 | Out-String)
-            $outR = (& $diskspd @base '-w0'   $arq 2>&1 | Out-String)
-            $res.Detalhe = "=== GRAVAÇÃO ===`n$outW`n=== LEITURA ===`n$outR"
-            # linha "total:  bytes | I/Os | MiB/s | I/O per s" -> MiB/s convertido para MB/s
-            if ($outW -match 'total:\s+\d+\s+\|\s+\d+\s+\|\s+([\d\.,]+)') { $res.Gravacao = [math]::Round([double]($Matches[1] -replace ',', '.') * 1.048576, 0) }
-            if ($outR -match 'total:\s+\d+\s+\|\s+\d+\s+\|\s+([\d\.,]+)') { $res.Leitura  = [math]::Round([double]($Matches[1] -replace ',', '.') * 1.048576, 0) }
+            $res.Metodo = "DiskSpd ($config)"
+            $medir = {
+                param([bool]$Grava)
+                $seg = if ($Grava) { 1 } else { $segLeitura }
+                $out = (& $diskspd "-c$($arqMB)M" '-b1M' '-t1' "-o$fila" '-Su' '-W0' "-d$seg" $(if ($Grava) { '-w100' } else { '-w0' }) $arq 2>&1 | Out-String)
+                # linha "total:  bytes | I/Os | MiB/s | I/O per s" -> MiB/s convertido para MB/s
+                if ($out -notmatch 'total:\s+\d+\s+\|\s+\d+\s+\|\s+([\d\.,]+)') { throw "Saída do DiskSpd não reconhecida: $($out.Trim())" }
+                [double]($Matches[1] -replace ',', '.') * 1.048576
+            }
         } else {
-            $res.Metodo = "Teste nativo (sem cache do Windows, blocos de 1 MiB, $Threads threads, $TotalGB GB). Para laudo oficial, prefira o DiskSpd"
-            if (-not ('WkDiskBench' -as [type])) { Add-Type -TypeDefinition $codigoBench -Language CSharp -ErrorAction Stop }
-            $bloco = 1MB
-            $porArq = [long][math]::Floor(($TotalGB * 1GB) / $Threads / $bloco) * $bloco
-            $arqs = [string[]](1..$Threads | ForEach-Object { Join-Path $pasta "teste_$_.dat" })
-            [WkDiskBench]::Prepare($arqs, $porArq)
-            [void][WkDiskBench]::Run($arqs, $porArq, $bloco, $true)   # preenchimento inicial (não medido)
-            $res.Gravacao = [math]::Round([WkDiskBench]::Run($arqs, $porArq, $bloco, $true), 0)
-            $res.Leitura  = [math]::Round([WkDiskBench]::Run($arqs, $porArq, $bloco, $false), 0)
-            $res.Detalhe = "Arquivos: $Threads x $([math]::Round($porArq / 1MB)) MiB em $pasta`nGravação sequencial: $($res.Gravacao) MB/s`nLeitura sequencial: $($res.Leitura) MB/s"
+            $res.Metodo = "Teste nativo ($config)"
+            if (-not ('WkSeqBench' -as [type])) { Add-Type -TypeDefinition $codigoBench -Language CSharp -ErrorAction Stop }
+            [WkSeqBench]::Create($arq, $tam)
+            [void][WkSeqBench]::Run($arq, $tam, 1MB, $fila, $true, 0, $tam)   # preenchimento inicial (não medido)
+            $medir = {
+                param([bool]$Grava)
+                # gravação limitada por volume, para respeitar o total definido em -TamanhoTesteGB
+                if ($Grava) { [WkSeqBench]::Run($arq, $tam, 1MB, $fila, $true, 10, $porRodada) }
+                else        { [WkSeqBench]::Run($arq, $tam, 1MB, $fila, $false, $segLeitura, [long]::MaxValue) }
+            }
         }
+
+        # Todas as leituras antes das gravações, para uma não atrapalhar a outra
+        $leituras = @(); $gravacoes = @(); $linhas = @()
+        foreach ($tipo in 'Leitura', 'Gravação') {
+            foreach ($i in 1..$Rodadas) {
+                Start-Sleep -Seconds $pausa
+                $v = [math]::Round((& $medir ($tipo -eq 'Gravação')), 0)
+                if ($tipo -eq 'Leitura') { $leituras += $v } else { $gravacoes += $v }
+                $linha = '{0} {1}/{2}: {3:N0} MB/s' -f $tipo, $i, $Rodadas, $v
+                $linhas += $linha
+                Write-Host "    $linha" -ForegroundColor Gray
+            }
+        }
+        $res.Leitura  = Get-Estatistica $leituras
+        $res.Gravacao = Get-Estatistica $gravacoes
+        $fmt = '{0}: mediana {1:N0} | mínimo {2:N0} | máximo {3:N0} MB/s | oscilação {4}%'
+        $res.Detalhe = (@($linhas) + '' +
+            ($fmt -f 'Leitura ', $res.Leitura.Mediana, $res.Leitura.Minimo, $res.Leitura.Maximo, $res.Leitura.OscilacaoPct) +
+            ($fmt -f 'Gravação', $res.Gravacao.Mediana, $res.Gravacao.Minimo, $res.Gravacao.Maximo, $res.Gravacao.OscilacaoPct)) -join "`n"
     } catch {
         $res.Erro = $_.Exception.Message
     } finally {
@@ -607,18 +678,21 @@ if ($SemTesteDisco) {
     Add-Check $catDisco 'Velocidade de disco' "$reqLeit; $reqGrav" "Espaço livre insuficiente para o teste de $TamanhoTesteGB GB" 'ATENCAO'
     Add-Secao 'Teste de velocidade de disco' 'Teste não executado: espaço livre insuficiente.'
 } else {
-    Write-Etapa "Teste de velocidade de disco em ${Unidade}: ($TamanhoTesteGB GB, pode levar alguns minutos)"
-    $bench = Invoke-TesteDisco -Letra $Unidade -TotalGB $TamanhoTesteGB -Threads $ThreadsTeste
-    $obsBench = "Método: $($bench.Metodo)." + $(if ($ehVM) { ' Em VM o resultado reflete o storage do host e pode sofrer influência de cache.' } else { '' })
+    Write-Etapa "Teste de velocidade de disco em ${Unidade}: ($RodadasTeste rodadas, cerca de 2 minutos)"
+    $bench = Invoke-TesteDisco -Letra $Unidade -TotalGB $TamanhoTesteGB -Rodadas $RodadasTeste
     if ($bench.Erro) {
         Add-Check $catDisco 'Velocidade de disco' "$reqLeit; $reqGrav" "Erro no teste: $($bench.Erro)" 'ATENCAO' 'Meça manualmente com DiskSpd ou CrystalDiskMark.'
     } else {
-        if ($null -ne $bench.Leitura) {
-            Add-Check $catDisco 'Velocidade de leitura' $reqLeit ('{0:N0} MB/s' -f $bench.Leitura) $(if ($bench.Leitura -ge 3000) { 'OK' } else { 'FALHA' }) $obsBench
-        } else { Add-Check $catDisco 'Velocidade de leitura' $reqLeit 'Não foi possível medir' 'ATENCAO' $obsBench }
-        if ($null -ne $bench.Gravacao) {
-            Add-Check $catDisco 'Velocidade de gravação' $reqGrav ('{0:N0} MB/s' -f $bench.Gravacao) $(if ($bench.Gravacao -ge 2000) { 'OK' } else { 'FALHA' }) $obsBench
-        } else { Add-Check $catDisco 'Velocidade de gravação' $reqGrav 'Não foi possível medir' 'ATENCAO' $obsBench }
+        foreach ($m in @(
+            @{ Item = 'Velocidade de leitura';  Req = $reqLeit; Est = $bench.Leitura;  Exigido = 3000 },
+            @{ Item = 'Velocidade de gravação'; Req = $reqGrav; Est = $bench.Gravacao; Exigido = 2000 })) {
+            $e = $m.Est
+            $st = Get-StatusDisco $e $m.Exigido
+            $obs = if ($st -eq 'ATENCAO') { "Inconclusivo: os valores oscilaram $($e.OscilacaoPct)% entre as rodadas. Repita com o servidor ocioso ou confirme com DiskSpd/CrystalDiskMark. " } else { '' }
+            if ($st -eq 'FALHA') { $obs += 'Antes de reprovar o disco só por este item, confirme com DiskSpd ou CrystalDiskMark. ' }
+            if ($ehVM) { $obs += 'Em VM, este é o desempenho que chega à VM; pode ser menor que o do SSD físico do host. ' }
+            Add-Check $catDisco $m.Item $m.Req ('{0:N0} MB/s (mín. {1:N0}, máx. {2:N0})' -f $e.Mediana, $e.Minimo, $e.Maximo) $st ($obs + "Mediana de $($e.Rodadas) rodadas. Método: $($bench.Metodo).")
+        }
     }
     Add-Secao 'Teste de velocidade de disco' ("Método: $($bench.Metodo)`n" + $bench.Detalhe + $(if ($bench.Erro) { "`nErro: $($bench.Erro)" } else { '' }))
 }
